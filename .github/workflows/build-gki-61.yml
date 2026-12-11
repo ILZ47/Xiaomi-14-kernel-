@@ -25,7 +25,7 @@ jobs:
     steps:
       - name: Maximize disk space on runner
         run: |
-          sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d/* /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h
 
       - name: Install build dependencies & repo

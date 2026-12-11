@@ -108,23 +108,32 @@ jobs:
                       code = block + code
                   init_c.write_text(code, encoding="utf-8")
 
-          # Отключаем -Werror на -Warray-bounds в Makefile ядра и KernelSU
-          extra_flags = "KBUILD_CFLAGS += -Wno-error=array-bounds -Wno-array-bounds\n"
-          root_mk = common_dir / "Makefile"
-          if root_mk.exists():
-              rm_txt = root_mk.read_text(encoding="utf-8")
-              if "-Wno-error=array-bounds" not in rm_txt:
-                  root_mk.write_text(extra_flags + rm_txt, encoding="utf-8")
-
-          for mk in [
-              common_dir / "drivers/kernelsu/Makefile",
-              common_dir / "KernelSU/kernel/Makefile",
-              common_dir / "KernelSU-Next/kernel/Makefile",
-          ]:
-              if mk.exists():
-                  mk_txt = mk.read_text(encoding="utf-8")
-                  if "-Wno-error=array-bounds" not in mk_txt:
-                      mk.write_text(extra_flags + mk_txt, encoding="utf-8")
+          # Защита _SIG_SET_BINOP в include/linux/signal.h при обращении к sig[2]/sig[3]
+          sig_h = common_dir / "include/linux/signal.h"
+          if sig_h.exists():
+              s_txt = sig_h.read_text(encoding="utf-8")
+              s_txt = re.sub(
+                  r'\bb2\s*=\s*b->sig\[2\]\s*;',
+                  'b2 = (_NSIG_WORDS > 2) ? b->sig[2] : 0;',
+                  s_txt
+              )
+              s_txt = re.sub(
+                  r'\bb3\s*=\s*b->sig\[3\]\s*;',
+                  'b3 = (_NSIG_WORDS > 3) ? b->sig[3] : 0;',
+                  s_txt
+              )
+              s_txt = re.sub(
+                  r'\ba2\s*=\s*a->sig\[2\]\s*;',
+                  'a2 = (_NSIG_WORDS > 2) ? a->sig[2] : 0;',
+                  s_txt
+              )
+              s_txt = re.sub(
+                  r'\ba3\s*=\s*a->sig\[3\]\s*;',
+                  'a3 = (_NSIG_WORDS > 3) ? a->sig[3] : 0;',
+                  s_txt
+              )
+              sig_h.write_text(s_txt, encoding="utf-8")
+              print("Guard-patched _SIG_SET_BINOP in include/linux/signal.h")
           PYEOF
 
       - name: Configure defconfig fragment for KSU & SUSFS

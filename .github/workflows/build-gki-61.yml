@@ -63,48 +63,52 @@ jobs:
           cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
           patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_"${{ inputs.susfs_branch }}".patch || true
 
-          KSU_DIR=""
-          if [ -d "KernelSU-Next" ]; then
-            KSU_DIR="KernelSU-Next"
-          elif [ -d "KernelSU" ]; then
-            KSU_DIR="KernelSU"
-          fi
+          for ksu_path in KernelSU-Next KernelSU drivers/kernelsu; do
+            if [ -d "$ksu_path" ] && [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+              (cd "$ksu_path" && patch -p1 --forward < "$(realpath ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch)") || true
+            fi
+          done
 
-          if [ -n "$KSU_DIR" ] && [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-            (cd "$KSU_DIR" && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch) || true
-          fi
-
-          # Страховка от несовпадения сигнатур/объявлений в core/init.c при патче SUSFS
-          if [ -n "$KSU_DIR" ] && [ -f "$KSU_DIR/kernel/core/init.c" ]; then
-            python3 - << 'PYEOF'
+          # Гарантированно объявляем ksu_late_loaded и ksu_lsm_hook_exit, если их не хватает в core/init.c
+          python3 - << 'PYEOF'
           from pathlib import Path
 
-          init_c = Path("/home/runner/kernel_work/common") / "${KSU_DIR}" / "kernel/core/init.c"
-          PYEOF
-            python3 - "$KSU_DIR" << 'PYEOF'
-          import sys
-          from pathlib import Path
+          common_dir = Path("/home/runner/kernel_work/common")
+          candidates = [
+              common_dir / "drivers/kernelsu/core/init.c",
+              common_dir / "KernelSU/kernel/core/init.c",
+              common_dir / "KernelSU-Next/kernel/core/init.c",
+          ]
 
-          ksu_dir = sys.argv[1]
-          init_c = Path("/home/runner/kernel_work/common") / ksu_dir / "kernel/core/init.c"
-          if init_c.exists():
+          for init_c in candidates:
+              if not init_c.exists():
+                  continue
               code = init_c.read_text(encoding="utf-8")
-              guard_lines = []
-              if "ksu_late_loaded" in code and "bool ksu_late_loaded" not in code and "extern bool ksu_late_loaded" not in code:
-                  guard_lines.append("bool ksu_late_loaded = false;")
-              if "ksu_lsm_hook_exit(" in code and "ksu_lsm_hook_exit" not in code.split("ksu_lsm_hook_exit(")[0]:
-                  guard_lines.append("static inline void ksu_lsm_hook_exit(void) {}")
-              if guard_lines:
-                  marker = "#include"
-                  idx = code.rfind(marker)
-                  if idx != -1:
-                      end_line = code.find("\n", idx)
-                      if end_line != -1:
-                          inject = "\n" + "\n".join(guard_lines) + "\n"
-                          code = code[:end_line + 1] + inject + code[end_line + 1:]
-                          init_c.write_text(code, encoding="utf-8")
+              if "ksu_late_loaded" not in code:
+                  continue
+
+              ksu_root = init_c.parent.parent
+              declared_elsewhere = any(
+                  "ksu_late_loaded" in f.read_text(encoding="utf-8", errors="ignore")
+                  for f in ksu_root.rglob("*.h")
+              )
+
+              additions = []
+              if not declared_elsewhere and "bool ksu_late_loaded" not in code:
+                  additions.append("bool ksu_late_loaded = false;")
+              if "ksu_lsm_hook_exit(" in code and "void ksu_lsm_hook_exit" not in code and "ksu_lsm_hook_exit(void)" not in code:
+                  additions.append("static inline void ksu_lsm_hook_exit(void) {}")
+
+              if additions:
+                  lines = code.splitlines()
+                  insert_idx = 0
+                  for idx, line in enumerate(lines):
+                      if line.lstrip().startswith("#include"):
+                          insert_idx = idx + 1
+                  lines[insert_idx:insert_idx] = additions
+                  init_c.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                  print(f"Patched {init_c} with: {additions}")
           PYEOF
-          fi
 
       - name: Configure defconfig fragment for KSU & SUSFS
         run: |

@@ -127,22 +127,30 @@ jobs:
                       code = block + code
                   init_c.write_text(code, encoding="utf-8")
 
-          # 2. Фикс обращения к sig[2]/sig[3] в include/linux/signal.h (только внутри тела макроса _SIG_SET_BINOP)
+          # 2. Безопасный доступ к sig[2]/sig[3] в include/linux/signal.h
           sig_h = common_dir / "include/linux/signal.h"
           if sig_h.exists():
               s_txt = sig_h.read_text(encoding="utf-8")
-              s_txt = s_txt.replace("b3 = b->sig[3];", "b3 = (_NSIG_WORDS > 3) ? b->sig[3] : 0UL;")
-              s_txt = s_txt.replace("b2 = b->sig[2];", "b2 = (_NSIG_WORDS > 2) ? b->sig[2] : 0UL;")
-              s_txt = s_txt.replace("a3 = a->sig[3];", "a3 = (_NSIG_WORDS > 3) ? a->sig[3] : 0UL;")
-              s_txt = s_txt.replace("a2 = a->sig[2];", "a2 = (_NSIG_WORDS > 2) ? a->sig[2] : 0UL;")
+              # Сначала возвращаем к виду с b->sig[2]/b->sig[3], если уже меняли ранее
+              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*3\s*\)\s*\?\s*b->sig\[3\]\s*:\s*0UL', 'b->sig[3]', s_txt)
+              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*2\s*\)\s*\?\s*b->sig\[2\]\s*:\s*0UL', 'b->sig[2]', s_txt)
+              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*3\s*\)\s*\?\s*a->sig\[3\]\s*:\s*0UL', 'a->sig[3]', s_txt)
+              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*2\s*\)\s*\?\s*a->sig\[2\]\s*:\s*0UL', 'a->sig[2]', s_txt)
+
+              s_txt = s_txt.replace("b->sig[3]", "((sizeof((b)->sig) / sizeof((b)->sig[0])) > 3 ? ((const unsigned long *)(b)->sig)[3] : 0UL)")
+              s_txt = s_txt.replace("b->sig[2]", "((sizeof((b)->sig) / sizeof((b)->sig[0])) > 2 ? ((const unsigned long *)(b)->sig)[2] : 0UL)")
+              s_txt = s_txt.replace("a->sig[3]", "((sizeof((a)->sig) / sizeof((a)->sig[0])) > 3 ? ((const unsigned long *)(a)->sig)[3] : 0UL)")
+              s_txt = s_txt.replace("a->sig[2]", "((sizeof((a)->sig) / sizeof((a)->sig[0])) > 2 ? ((const unsigned long *)(a)->sig)[2] : 0UL)")
               sig_h.write_text(s_txt, encoding="utf-8")
 
-          # 3. Отключаем -Werror на уровне scripts/Makefile.extrawarn и KBUILD_CFLAGS
+          # 3. Отключаем -Werror и -Warray-bounds в scripts/Makefile.extrawarn
           extrawarn = common_dir / "scripts/Makefile.extrawarn"
           if extrawarn.exists():
               ew_txt = extrawarn.read_text(encoding="utf-8")
               ew_txt = ew_txt.replace("KBUILD_CFLAGS += -Werror", "# KBUILD_CFLAGS += -Werror")
               ew_txt = ew_txt.replace("ifdef CONFIG_WERROR", "ifeq (0,1)")
+              if "-Wno-array-bounds" not in ew_txt:
+                  ew_txt += "\nKBUILD_CFLAGS += -Wno-array-bounds -Wno-error=array-bounds\n"
               extrawarn.write_text(ew_txt, encoding="utf-8")
 
           # 4. Подключаем фрагмент конфига в common/BUILD.bazel
@@ -173,7 +181,6 @@ jobs:
       - name: Build GKI kernel with Bazel
         run: |
           cd ~/kernel_work
-          KCFLAGS="-Wno-error=array-bounds -Wno-array-bounds" \
           tools/bazel run //common:kernel_aarch64_dist -- \
             --config=fast \
             --dist_dir=out/dist \

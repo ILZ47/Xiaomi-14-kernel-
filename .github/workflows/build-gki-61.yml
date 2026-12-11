@@ -77,8 +77,6 @@ jobs:
         run: |
           cd ~/kernel_work/common
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
-
-          # KernelSU & SUSFS
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
@@ -97,10 +95,20 @@ jobs:
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           EOF
 
+          cd ~/kernel_work
+          tools/bazel run //common:kernel_aarch64_config -- --config=fast
+          OUT_DIR=$(tools/bazel info output_path --config=fast)
+          K_OUT=$(find "$OUT_DIR" -name ".config" -path "*kernel_aarch64*" | head -n 1 | xargs dirname)
+          if [ -n "$K_OUT" ] && [ -f "$K_OUT/.config" ]; then
+            make -C common O="$K_OUT" ARCH=arm64 LLVM=1 savedefconfig
+            cp "$K_OUT/defconfig" common/arch/arm64/configs/gki_defconfig
+          fi
+
       - name: Build GKI kernel with Bazel
         run: |
           cd ~/kernel_work
           tools/bazel run //common:kernel_aarch64_dist -- \
+            --config=fast \
             --dist_dir=out/dist \
             --//build/kernel/kleaf:kmi_symbol_list_strict_mode=false
 

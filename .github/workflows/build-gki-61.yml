@@ -83,28 +83,17 @@ jobs:
               if not init_c.exists():
                   continue
               code = init_c.read_text(encoding="utf-8")
-              if "ksu_late_loaded" not in code:
+              if "ksu_late_loaded" not in code or "bool ksu_late_loaded" in code:
                   continue
 
-              first_use = code.find("ksu_late_loaded")
-              prefix = code[:first_use]
-              has_prior_decl = ("bool ksu_late_loaded" in prefix) or ("ksu_late_loaded" in prefix and "=" in prefix and ";" in prefix)
-
-              additions = []
-              if not has_prior_decl:
-                  additions.append("bool ksu_late_loaded = false;")
-              if "ksu_lsm_hook_exit(" in code and "ksu_lsm_hook_exit" not in prefix:
-                  additions.append("static inline void ksu_lsm_hook_exit(void) {}")
-
-              if additions:
-                  lines = code.splitlines()
-                  insert_idx = 0
-                  for idx, line in enumerate(lines):
-                      if line.lstrip().startswith("#include"):
-                          insert_idx = idx + 1
-                  lines[insert_idx:insert_idx] = additions
-                  init_c.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                  print(f"Patched {init_c} with: {additions}")
+              lines = code.splitlines()
+              insert_idx = 0
+              for idx, line in enumerate(lines):
+                  if line.lstrip().startswith("#include"):
+                      insert_idx = idx + 1
+              lines.insert(insert_idx, "bool ksu_late_loaded = false;")
+              init_c.write_text("\n".join(lines) + "\n", encoding="utf-8")
+              print(f"Inserted 'bool ksu_late_loaded = false;' into {init_c}")
           PYEOF
 
       - name: Configure defconfig fragment for KSU & SUSFS

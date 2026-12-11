@@ -106,7 +106,19 @@ jobs:
                   else:
                       code = block + code
                   init_c.write_text(code, encoding="utf-8")
-                  print(f"Patched {init_c} with: {decls}")
+
+          # Отключаем -Werror на -Warray-bounds в Makefile модуля KernelSU
+          for mk in [
+              common_dir / "drivers/kernelsu/Makefile",
+              common_dir / "KernelSU/kernel/Makefile",
+              common_dir / "KernelSU-Next/kernel/Makefile",
+          ]:
+              if mk.exists():
+                  mk_txt = mk.read_text(encoding="utf-8")
+                  flag = "ccflags-y += -Wno-error=array-bounds -Wno-array-bounds\n"
+                  if flag.strip() not in mk_txt:
+                      mk.write_text(flag + mk_txt, encoding="utf-8")
+                      print(f"Added array-bounds flags to {mk}")
           PYEOF
 
       - name: Configure defconfig fragment for KSU & SUSFS

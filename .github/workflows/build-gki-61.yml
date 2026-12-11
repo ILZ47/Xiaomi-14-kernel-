@@ -69,7 +69,6 @@ jobs:
             fi
           done
 
-          # Гарантированно объявляем ksu_late_loaded и ksu_lsm_hook_exit, если их не хватает в core/init.c
           python3 - << 'PYEOF'
           from pathlib import Path
 
@@ -87,16 +86,14 @@ jobs:
               if "ksu_late_loaded" not in code:
                   continue
 
-              ksu_root = init_c.parent.parent
-              declared_elsewhere = any(
-                  "ksu_late_loaded" in f.read_text(encoding="utf-8", errors="ignore")
-                  for f in ksu_root.rglob("*.h")
-              )
+              first_use = code.find("ksu_late_loaded")
+              prefix = code[:first_use]
+              has_prior_decl = ("bool ksu_late_loaded" in prefix) or ("ksu_late_loaded" in prefix and "=" in prefix and ";" in prefix)
 
               additions = []
-              if not declared_elsewhere and "bool ksu_late_loaded" not in code:
+              if not has_prior_decl:
                   additions.append("bool ksu_late_loaded = false;")
-              if "ksu_lsm_hook_exit(" in code and "void ksu_lsm_hook_exit" not in code and "ksu_lsm_hook_exit(void)" not in code:
+              if "ksu_lsm_hook_exit(" in code and "ksu_lsm_hook_exit" not in prefix:
                   additions.append("static inline void ksu_lsm_hook_exit(void) {}")
 
               if additions:

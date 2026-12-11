@@ -1,0 +1,115 @@
+name: Build GKI 6.1 (KernelSU + SUSFS for FinaSU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'GKI Kernel Branch'
+        required: true
+        default: 'common-android14-6.1'
+      susfs_branch:
+        description: 'SUSFS Branch (e.g. gki-android14-6.1)'
+        required: true
+        default: 'gki-android14-6.1'
+      ksu_variant:
+        description: 'KernelSU setup arg (next / main)'
+        required: true
+        default: 'next'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Maximize disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d/* /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies & repo
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y git curl python3 python3-pip bc bison flex libssl-dev libelf-dev zip unzip zstd lz4 cpio rsync
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo | sudo tee /usr/local/bin/repo > /dev/null
+          sudo chmod a+rx /usr/local/bin/repo
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+
+      - name: Sync GKI 6.1 kernel sources
+        run: |
+          mkdir -p ~/kernel_work && cd ~/kernel_work
+          repo init -u https://android.googlesource.com/kernel/manifest -b "${{ inputs.kernel_branch }}" --depth=1
+          repo sync -c -j$(nproc) --no-tags --fail-fast
+
+      - name: Integrate KernelSU
+        run: |
+          cd ~/kernel_work/common
+          if [ "${{ inputs.ksu_variant }}" = "main" ]; then
+            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
+          else
+            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "${{ inputs.ksu_variant }}"
+          fi
+
+      - name: Clone & apply SUSFS patches
+        run: |
+          cd ~/kernel_work
+          git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || \
+          git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/pershoot/susfs4ksu.git susfs4ksu
+
+          cd ~/kernel_work/common
+          cp ../susfs4ksu/kernel_patches/fs/* fs/
+          cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_"${{ inputs.susfs_branch }}".patch || true
+
+          if [ -d "KernelSU-Next" ]; then
+            cd KernelSU-Next
+          elif [ -d "KernelSU" ]; then
+            cd KernelSU
+          fi
+
+          if [ -f "../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+            patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+          fi
+
+      - name: Configure gki_defconfig for KSU & SUSFS
+        run: |
+          cd ~/kernel_work/common
+          cat << 'EOF' >> arch/arm64/configs/gki_defconfig
+
+          # KernelSU & SUSFS
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          EOF
+
+      - name: Build GKI kernel with Bazel
+        run: |
+          cd ~/kernel_work
+          tools/bazel run //common:kernel_aarch64_dist -- \
+            --dist_dir=out/dist \
+            --//build/kernel/kleaf:kmi_symbol_list_strict_mode=false
+
+      - name: Upload built kernel images as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gki-6.1-ksu-susfs-images
+          path: |
+            ~/kernel_work/out/dist/Image
+            ~/kernel_work/out/dist/Image.lz4
+            ~/kernel_work/out/dist/Image.gz
+          if-no-files-found: error

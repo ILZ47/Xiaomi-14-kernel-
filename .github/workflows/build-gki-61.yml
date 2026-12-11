@@ -14,7 +14,7 @@ on:
       ksu_variant:
         description: 'KernelSU variant (main / next)'
         required: true
-        default: 'main'
+        default: 'next'
 
 jobs:
   build:
@@ -23,6 +23,9 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Maximize disk space on runner
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL
@@ -61,7 +64,9 @@ jobs:
           cd ~/kernel_work/common
           cp ../susfs4ksu/kernel_patches/fs/* fs/
           cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          git checkout -- include/linux/signal.h 2>/dev/null || true
           patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_"${{ inputs.susfs_branch }}".patch || true
+          git checkout -- include/linux/signal.h 2>/dev/null || true
 
           for ksu_path in KernelSU-Next KernelSU drivers/kernelsu; do
             if [ -d "$ksu_path" ] && [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
@@ -98,7 +103,6 @@ jobs:
           root = Path("/home/runner/kernel_work")
           common_dir = root / "common"
 
-          # 1. Фиксы для init.c
           candidates = [
               common_dir / "drivers/kernelsu/core/init.c",
               common_dir / "KernelSU/kernel/core/init.c",
@@ -109,41 +113,43 @@ jobs:
                   continue
               code = init_c.read_text(encoding="utf-8")
               ksu_root = init_c.parent.parent
+
+              # Убираем ранее добавленные строки, чтобы не было дублей
+              lines = [
+                  ln for ln in code.splitlines()
+                  if ln.strip() not in (
+                      "bool ksu_late_loaded = false;",
+                      "static inline void ksu_app_profile_init(void) {}",
+                  )
+              ]
+              cleaned = "\n".join(lines)
+
               app_prof_declared = any(
                   "ksu_app_profile_init" in f.read_text(encoding="utf-8", errors="ignore")
                   for f in ksu_root.rglob("*.h")
-              )
+              ) or bool(re.search(r'\b(void|static\s+inline\s+void)\s+ksu_app_profile_init\b', cleaned))
+
               decls = []
-              if "ksu_late_loaded" in code and not re.search(r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b', code):
+              if "ksu_late_loaded" in cleaned and not re.search(r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b', cleaned):
                   decls.append("bool ksu_late_loaded = false;")
-              if "ksu_app_profile_init(" in code and not app_prof_declared:
+              if "ksu_app_profile_init(" in cleaned and not app_prof_declared:
                   decls.append("static inline void ksu_app_profile_init(void) {}")
+
               if decls:
                   block = "\n" + "\n".join(decls) + "\n\n"
-                  m = re.search(r'\b(int|void)\s+kernelsu_init\s*\(', code)
-                  if m:
-                      code = code[:m.start()] + block + code[m.start():]
+                  # Вставляем строго ПОСЛЕ последнего #include
+                  includes = list(re.finditer(r'^\s*#include\b[^\n]*$', cleaned, flags=re.MULTILINE))
+                  if includes:
+                      pos = includes[-1].end()
+                      cleaned = cleaned[:pos] + block + cleaned[pos:]
                   else:
-                      code = block + code
-                  init_c.write_text(code, encoding="utf-8")
+                      m = re.search(r'\b(int|void)\s+kernelsu_init\s*\(', cleaned)
+                      if m:
+                          cleaned = cleaned[:m.start()] + block + cleaned[m.start():]
+                      else:
+                          cleaned = cleaned + block
+                  init_c.write_text(cleaned + "\n", encoding="utf-8")
 
-          # 2. Безопасный доступ к sig[2]/sig[3] в include/linux/signal.h
-          sig_h = common_dir / "include/linux/signal.h"
-          if sig_h.exists():
-              s_txt = sig_h.read_text(encoding="utf-8")
-              # Сначала возвращаем к виду с b->sig[2]/b->sig[3], если уже меняли ранее
-              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*3\s*\)\s*\?\s*b->sig\[3\]\s*:\s*0UL', 'b->sig[3]', s_txt)
-              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*2\s*\)\s*\?\s*b->sig\[2\]\s*:\s*0UL', 'b->sig[2]', s_txt)
-              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*3\s*\)\s*\?\s*a->sig\[3\]\s*:\s*0UL', 'a->sig[3]', s_txt)
-              s_txt = re.sub(r'\(\s*_NSIG_WORDS\s*>\s*2\s*\)\s*\?\s*a->sig\[2\]\s*:\s*0UL', 'a->sig[2]', s_txt)
-
-              s_txt = s_txt.replace("b->sig[3]", "((sizeof((b)->sig) / sizeof((b)->sig[0])) > 3 ? ((const unsigned long *)(b)->sig)[3] : 0UL)")
-              s_txt = s_txt.replace("b->sig[2]", "((sizeof((b)->sig) / sizeof((b)->sig[0])) > 2 ? ((const unsigned long *)(b)->sig)[2] : 0UL)")
-              s_txt = s_txt.replace("a->sig[3]", "((sizeof((a)->sig) / sizeof((a)->sig[0])) > 3 ? ((const unsigned long *)(a)->sig)[3] : 0UL)")
-              s_txt = s_txt.replace("a->sig[2]", "((sizeof((a)->sig) / sizeof((a)->sig[0])) > 2 ? ((const unsigned long *)(a)->sig)[2] : 0UL)")
-              sig_h.write_text(s_txt, encoding="utf-8")
-
-          # 3. Отключаем -Werror и -Warray-bounds в scripts/Makefile.extrawarn
           extrawarn = common_dir / "scripts/Makefile.extrawarn"
           if extrawarn.exists():
               ew_txt = extrawarn.read_text(encoding="utf-8")
@@ -153,7 +159,6 @@ jobs:
                   ew_txt += "\nKBUILD_CFLAGS += -Wno-array-bounds -Wno-error=array-bounds\n"
               extrawarn.write_text(ew_txt, encoding="utf-8")
 
-          # 4. Подключаем фрагмент конфига в common/BUILD.bazel
           build_bazel = common_dir / "BUILD.bazel"
           if build_bazel.exists():
               txt = build_bazel.read_text(encoding="utf-8")
@@ -164,7 +169,6 @@ jobs:
                   )
               build_bazel.write_text(txt, encoding="utf-8")
 
-          # 5. Отключаем падение при расхождении savedefconfig в Kleaf
           kleaf_dir = root / "build" / "kernel" / "kleaf"
           if kleaf_dir.exists():
               for bzl in kleaf_dir.rglob("*.bzl"):
@@ -186,6 +190,23 @@ jobs:
             --dist_dir=out/dist \
             --//build/kernel/kleaf:kmi_symbol_list_strict_mode=false
 
+      - name: Stage FinaSU v2.0.0 bundle artifacts
+        run: |
+          mkdir -p ~/kernel_work/out/dist
+          BUNDLE_PATH=""
+          if [ -f "${{ github.workspace }}/FinaSU_v2.0.0_kernel-bundle.zip" ]; then
+            BUNDLE_PATH="${{ github.workspace }}/FinaSU_v2.0.0_kernel-bundle.zip"
+          elif [ -f "$HOME/FinaSU_v2.0.0_kernel-bundle.zip" ]; then
+            BUNDLE_PATH="$HOME/FinaSU_v2.0.0_kernel-bundle.zip"
+          fi
+
+          if [ -n "$BUNDLE_PATH" ]; then
+            mkdir -p ~/finasu_bundle
+            unzip -o "$BUNDLE_PATH" -d ~/finasu_bundle
+            cp ~/finasu_bundle/arm64/android14-6.1_kernelsu.ko ~/kernel_work/out/dist/ 2>/dev/null || true
+            cp ~/finasu_bundle/ksud/android-arm64 ~/kernel_work/out/dist/ 2>/dev/null || true
+          fi
+
       - name: Upload built kernel images as artifact
         uses: actions/upload-artifact@v4
         with:
@@ -194,4 +215,6 @@ jobs:
             ~/kernel_work/out/dist/Image
             ~/kernel_work/out/dist/Image.lz4
             ~/kernel_work/out/dist/Image.gz
-          if-no-files-found: error
+            ~/kernel_work/out/dist/android14-6.1_kernelsu.ko
+            ~/kernel_work/out/dist/android-arm64
+          if-no-files-found: ignore

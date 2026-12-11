@@ -1,3 +1,4 @@
+
 name: Build GKI 6.1 (KernelSU + SUSFS for FinaSU)
 
 on:
@@ -70,6 +71,7 @@ jobs:
           done
 
           python3 - << 'PYEOF'
+          import re
           from pathlib import Path
 
           common_dir = Path("/home/runner/kernel_work/common")
@@ -85,33 +87,26 @@ jobs:
               code = init_c.read_text(encoding="utf-8")
               ksu_root = init_c.parent.parent
 
-              # Проверяем, объявлена ли ksu_app_profile_init в заголовочных файлах KSU
               app_prof_declared = any(
                   "ksu_app_profile_init" in f.read_text(encoding="utf-8", errors="ignore")
                   for f in ksu_root.rglob("*.h")
               )
 
-              lines = code.splitlines()
-              # Удаляем старые вставки, если они были вставлены не на верхний уровень
-              lines = [
-                  ln for ln in lines
-                  if ln.strip() not in ("bool ksu_late_loaded = false;", "static inline void ksu_app_profile_init(void) {}")
-              ]
+              decls = []
+              if "ksu_late_loaded" in code and not re.search(r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b', code):
+                  decls.append("bool ksu_late_loaded = false;")
+              if "ksu_app_profile_init(" in code and not app_prof_declared:
+                  decls.append("static inline void ksu_app_profile_init(void) {}")
 
-              top_decls = []
-              if "ksu_late_loaded" in "\n".join(lines):
-                  top_decls.append("bool ksu_late_loaded = false;")
-              if "ksu_app_profile_init(" in "\n".join(lines) and not app_prof_declared:
-                  top_decls.append("static inline void ksu_app_profile_init(void) {}")
-
-              if top_decls:
-                  insert_idx = 0
-                  for idx, line in enumerate(lines):
-                      if line.lstrip().startswith("#include"):
-                          insert_idx = idx + 1
-                  lines[insert_idx:insert_idx] = top_decls
-                  init_c.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                  print(f"Updated {init_c} with: {top_decls}")
+              if decls:
+                  block = "\n" + "\n".join(decls) + "\n\n"
+                  m = re.search(r'\b(int|void)\s+kernelsu_init\s*\(', code)
+                  if m:
+                      code = code[:m.start()] + block + code[m.start():]
+                  else:
+                      code = block + code
+                  init_c.write_text(code, encoding="utf-8")
+                  print(f"Patched {init_c} with: {decls}")
           PYEOF
 
       - name: Configure defconfig fragment for KSU & SUSFS

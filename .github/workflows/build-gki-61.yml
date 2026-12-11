@@ -108,27 +108,26 @@ jobs:
                       code = block + code
                   init_c.write_text(code, encoding="utf-8")
 
-          # Безопасно заменяем _SIG_SET_BINOP в include/linux/signal.h через #if по _NSIG_WORDS
           sig_h = common_dir / "include/linux/signal.h"
           if sig_h.exists():
               s_txt = sig_h.read_text(encoding="utf-8")
               pattern = re.compile(r'#define\s+_SIG_SET_BINOP\(.*?\n\n', re.DOTALL)
-              replacement = """#define _SIG_SET_BINOP(a, b, op) \\
-do { \\
-\tunsigned long *__a = (a)->sig, *__b = (b)->sig; \\
-\t__a[0] = op(__a[0], __b[0]); \\
-#if _NSIG_WORDS >= 2
-\t__a[1] = op(__a[1], __b[1]); \\
-#endif
-#if _NSIG_WORDS >= 3
-\t__a[2] = op(__a[2], __b[2]); \\
-#endif
-#if _NSIG_WORDS >= 4
-\t__a[3] = op(__a[3], __b[3]); \\
-#endif
-} while (0)
-
-"""
+              replacement = (
+                  "#define _SIG_SET_BINOP(a, b, op) \\\n"
+                  "do { \\\n"
+                  "    unsigned long *__a = (a)->sig, *__b = (b)->sig; \\\n"
+                  "    __a[0] = op(__a[0], __b[0]); \\\n"
+                  "#if _NSIG_WORDS >= 2\n"
+                  "    __a[1] = op(__a[1], __b[1]); \\\n"
+                  "#endif\n"
+                  "#if _NSIG_WORDS >= 3\n"
+                  "    __a[2] = op(__a[2], __b[2]); \\\n"
+                  "#endif\n"
+                  "#if _NSIG_WORDS >= 4\n"
+                  "    __a[3] = op(__a[3], __b[3]); \\\n"
+                  "#endif\n"
+                  "} while (0)\n\n"
+              )
               if pattern.search(s_txt):
                   s_txt = pattern.sub(replacement, s_txt, count=1)
                   sig_h.write_text(s_txt, encoding="utf-8")

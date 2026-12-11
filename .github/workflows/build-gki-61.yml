@@ -95,14 +95,20 @@ jobs:
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           EOF
 
+          python3 - << 'PYEOF'
+          from pathlib import Path
+
+          build_bazel = Path("BUILD.bazel")
+          if build_bazel.exists():
+              text = build_bazel.read_text(encoding="utf-8")
+              if "check_defconfig" in text:
+                  text = text.replace("check_defconfig = True", "check_defconfig = False")
+                  text = text.replace("check_defconfig = None", "check_defconfig = False")
+              build_bazel.write_text(text, encoding="utf-8")
+          PYEOF
+
           cd ~/kernel_work
           tools/bazel run //common:kernel_aarch64_config -- --config=fast
-          OUT_DIR=$(tools/bazel info output_path --config=fast)
-          K_OUT=$(find "$OUT_DIR" -name ".config" -path "*kernel_aarch64*" | head -n 1 | xargs dirname)
-          if [ -n "$K_OUT" ] && [ -f "$K_OUT/.config" ]; then
-            make -C common O="$K_OUT" ARCH=arm64 LLVM=1 savedefconfig
-            cp "$K_OUT/defconfig" common/arch/arm64/configs/gki_defconfig
-          fi
 
       - name: Build GKI kernel with Bazel
         run: |

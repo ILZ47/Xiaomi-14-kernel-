@@ -61,9 +61,7 @@ jobs:
           cd ~/kernel_work/common
           cp ../susfs4ksu/kernel_patches/fs/* fs/
           cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
-          git checkout -- include/linux/signal.h 2>/dev/null || true
           patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_"${{ inputs.susfs_branch }}".patch || true
-          git checkout -- include/linux/signal.h 2>/dev/null || true
 
           for ksu_path in KernelSU-Next KernelSU drivers/kernelsu; do
             if [ -d "$ksu_path" ] && [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
@@ -71,54 +69,7 @@ jobs:
             fi
           done
 
-          python3 - << 'PYEOF'
-          import re
-          from pathlib import Path
-
-          common_dir = Path("/home/runner/kernel_work/common")
-          candidates = [
-              common_dir / "drivers/kernelsu/core/init.c",
-              common_dir / "KernelSU/kernel/core/init.c",
-              common_dir / "KernelSU-Next/kernel/core/init.c",
-          ]
-
-          for init_c in candidates:
-              if not init_c.exists():
-                  continue
-              code = init_c.read_text(encoding="utf-8")
-              ksu_root = init_c.parent.parent
-
-              app_prof_declared = any(
-                  "ksu_app_profile_init" in f.read_text(encoding="utf-8", errors="ignore")
-                  for f in ksu_root.rglob("*.h")
-              )
-
-              decls = []
-              if "ksu_late_loaded" in code and not re.search(r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b', code):
-                  decls.append("bool ksu_late_loaded = false;")
-              if "ksu_app_profile_init(" in code and not app_prof_declared:
-                  decls.append("static inline void ksu_app_profile_init(void) {}")
-
-              if decls:
-                  block = "\n" + "\n".join(decls) + "\n\n"
-                  m = re.search(r'\b(int|void)\s+kernelsu_init\s*\(', code)
-                  if m:
-                      code = code[:m.start()] + block + code[m.start():]
-                  else:
-                      code = block + code
-                  init_c.write_text(code, encoding="utf-8")
-
-          # Отключаем -Werror на уровне scripts/Makefile.extrawarn и KBUILD_CFLAGS
-          extrawarn = common_dir / "scripts/Makefile.extrawarn"
-          if extrawarn.exists():
-              ew_txt = extrawarn.read_text(encoding="utf-8")
-              ew_txt = ew_txt.replace("KBUILD_CFLAGS += -Werror", "# KBUILD_CFLAGS += -Werror")
-              ew_txt = ew_txt.replace("ifdef CONFIG_WERROR", "ifeq (0,1)")
-              extrawarn.write_text(ew_txt, encoding="utf-8")
-              print("Disabled forced -Werror in scripts/Makefile.extrawarn")
-          PYEOF
-
-      - name: Configure defconfig fragment for KSU & SUSFS
+      - name: Configure defconfig fragment & apply source fixes
         run: |
           cd ~/kernel_work/common
           cat << 'EOF' > arch/arm64/configs/ksu_susfs.fragment
@@ -141,11 +92,61 @@ jobs:
           EOF
 
           python3 - << 'PYEOF'
+          import re
           from pathlib import Path
 
           root = Path("/home/runner/kernel_work")
+          common_dir = root / "common"
 
-          build_bazel = root / "common" / "BUILD.bazel"
+          # 1. Фиксы для init.c
+          candidates = [
+              common_dir / "drivers/kernelsu/core/init.c",
+              common_dir / "KernelSU/kernel/core/init.c",
+              common_dir / "KernelSU-Next/kernel/core/init.c",
+          ]
+          for init_c in candidates:
+              if not init_c.exists():
+                  continue
+              code = init_c.read_text(encoding="utf-8")
+              ksu_root = init_c.parent.parent
+              app_prof_declared = any(
+                  "ksu_app_profile_init" in f.read_text(encoding="utf-8", errors="ignore")
+                  for f in ksu_root.rglob("*.h")
+              )
+              decls = []
+              if "ksu_late_loaded" in code and not re.search(r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b', code):
+                  decls.append("bool ksu_late_loaded = false;")
+              if "ksu_app_profile_init(" in code and not app_prof_declared:
+                  decls.append("static inline void ksu_app_profile_init(void) {}")
+              if decls:
+                  block = "\n" + "\n".join(decls) + "\n\n"
+                  m = re.search(r'\b(int|void)\s+kernelsu_init\s*\(', code)
+                  if m:
+                      code = code[:m.start()] + block + code[m.start():]
+                  else:
+                      code = block + code
+                  init_c.write_text(code, encoding="utf-8")
+
+          # 2. Фикс обращения к sig[2]/sig[3] в include/linux/signal.h (только внутри тела макроса _SIG_SET_BINOP)
+          sig_h = common_dir / "include/linux/signal.h"
+          if sig_h.exists():
+              s_txt = sig_h.read_text(encoding="utf-8")
+              s_txt = s_txt.replace("b3 = b->sig[3];", "b3 = (_NSIG_WORDS > 3) ? b->sig[3] : 0UL;")
+              s_txt = s_txt.replace("b2 = b->sig[2];", "b2 = (_NSIG_WORDS > 2) ? b->sig[2] : 0UL;")
+              s_txt = s_txt.replace("a3 = a->sig[3];", "a3 = (_NSIG_WORDS > 3) ? a->sig[3] : 0UL;")
+              s_txt = s_txt.replace("a2 = a->sig[2];", "a2 = (_NSIG_WORDS > 2) ? a->sig[2] : 0UL;")
+              sig_h.write_text(s_txt, encoding="utf-8")
+
+          # 3. Отключаем -Werror на уровне scripts/Makefile.extrawarn и KBUILD_CFLAGS
+          extrawarn = common_dir / "scripts/Makefile.extrawarn"
+          if extrawarn.exists():
+              ew_txt = extrawarn.read_text(encoding="utf-8")
+              ew_txt = ew_txt.replace("KBUILD_CFLAGS += -Werror", "# KBUILD_CFLAGS += -Werror")
+              ew_txt = ew_txt.replace("ifdef CONFIG_WERROR", "ifeq (0,1)")
+              extrawarn.write_text(ew_txt, encoding="utf-8")
+
+          # 4. Подключаем фрагмент конфига в common/BUILD.bazel
+          build_bazel = common_dir / "BUILD.bazel"
           if build_bazel.exists():
               txt = build_bazel.read_text(encoding="utf-8")
               if "ksu_susfs.fragment" not in txt:
@@ -155,6 +156,7 @@ jobs:
                   )
               build_bazel.write_text(txt, encoding="utf-8")
 
+          # 5. Отключаем падение при расхождении savedefconfig в Kleaf
           kleaf_dir = root / "build" / "kernel" / "kleaf"
           if kleaf_dir.exists():
               for bzl in kleaf_dir.rglob("*.bzl"):
@@ -171,6 +173,7 @@ jobs:
       - name: Build GKI kernel with Bazel
         run: |
           cd ~/kernel_work
+          KCFLAGS="-Wno-error=array-bounds -Wno-array-bounds" \
           tools/bazel run //common:kernel_aarch64_dist -- \
             --config=fast \
             --dist_dir=out/dist \

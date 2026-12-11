@@ -12,9 +12,9 @@ on:
         required: true
         default: 'gki-android14-6.1'
       ksu_variant:
-        description: 'KernelSU setup arg (next / main)'
+        description: 'KernelSU variant (main / next)'
         required: true
-        default: 'next'
+        default: 'main'
 
 jobs:
   build:
@@ -46,10 +46,10 @@ jobs:
       - name: Integrate KernelSU
         run: |
           cd ~/kernel_work/common
-          if [ "${{ inputs.ksu_variant }}" = "main" ]; then
-            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
+          if [ "${{ inputs.ksu_variant }}" = "next" ]; then
+            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
           else
-            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "${{ inputs.ksu_variant }}"
+            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
           fi
 
       - name: Clone & apply SUSFS patches
@@ -63,14 +63,47 @@ jobs:
           cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
           patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_"${{ inputs.susfs_branch }}".patch || true
 
+          KSU_DIR=""
           if [ -d "KernelSU-Next" ]; then
-            cd KernelSU-Next
+            KSU_DIR="KernelSU-Next"
           elif [ -d "KernelSU" ]; then
-            cd KernelSU
+            KSU_DIR="KernelSU"
           fi
 
-          if [ -f "../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-            patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch || true
+          if [ -n "$KSU_DIR" ] && [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+            (cd "$KSU_DIR" && patch -p1 --forward < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch) || true
+          fi
+
+          # Страховка от несовпадения сигнатур/объявлений в core/init.c при патче SUSFS
+          if [ -n "$KSU_DIR" ] && [ -f "$KSU_DIR/kernel/core/init.c" ]; then
+            python3 - << 'PYEOF'
+          from pathlib import Path
+
+          init_c = Path("/home/runner/kernel_work/common") / "${KSU_DIR}" / "kernel/core/init.c"
+          PYEOF
+            python3 - "$KSU_DIR" << 'PYEOF'
+          import sys
+          from pathlib import Path
+
+          ksu_dir = sys.argv[1]
+          init_c = Path("/home/runner/kernel_work/common") / ksu_dir / "kernel/core/init.c"
+          if init_c.exists():
+              code = init_c.read_text(encoding="utf-8")
+              guard_lines = []
+              if "ksu_late_loaded" in code and "bool ksu_late_loaded" not in code and "extern bool ksu_late_loaded" not in code:
+                  guard_lines.append("bool ksu_late_loaded = false;")
+              if "ksu_lsm_hook_exit(" in code and "ksu_lsm_hook_exit" not in code.split("ksu_lsm_hook_exit(")[0]:
+                  guard_lines.append("static inline void ksu_lsm_hook_exit(void) {}")
+              if guard_lines:
+                  marker = "#include"
+                  idx = code.rfind(marker)
+                  if idx != -1:
+                      end_line = code.find("\n", idx)
+                      if end_line != -1:
+                          inject = "\n" + "\n".join(guard_lines) + "\n"
+                          code = code[:end_line + 1] + inject + code[end_line + 1:]
+                          init_c.write_text(code, encoding="utf-8")
+          PYEOF
           fi
 
       - name: Configure defconfig fragment for KSU & SUSFS
@@ -100,7 +133,6 @@ jobs:
 
           root = Path("/home/runner/kernel_work")
 
-          # 1. Подключаем фрагмент в common/BUILD.bazel
           build_bazel = root / "common" / "BUILD.bazel"
           if build_bazel.exists():
               txt = build_bazel.read_text(encoding="utf-8")
@@ -111,19 +143,16 @@ jobs:
                   )
               build_bazel.write_text(txt, encoding="utf-8")
 
-          # 2. Отключаем падение при расхождении savedefconfig в Kleaf
           kleaf_dir = root / "build" / "kernel" / "kleaf"
           if kleaf_dir.exists():
               for bzl in kleaf_dir.rglob("*.bzl"):
                   content = bzl.read_text(encoding="utf-8")
                   if "savedefconfig does not match" in content:
                       lines = content.splitlines()
-                      new_lines = []
-                      for line in lines:
-                          if "savedefconfig does not match" in line:
-                              new_lines.append(line.replace("fail(", "# fail("))
-                          else:
-                              new_lines.append(line)
+                      new_lines = [
+                          line.replace("fail(", "# fail(") if "savedefconfig does not match" in line else line
+                          for line in lines
+                      ]
                       bzl.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
           PYEOF
 

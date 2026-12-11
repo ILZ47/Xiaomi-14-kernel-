@@ -108,32 +108,31 @@ jobs:
                       code = block + code
                   init_c.write_text(code, encoding="utf-8")
 
-          # Защита _SIG_SET_BINOP в include/linux/signal.h при обращении к sig[2]/sig[3]
+          # Безопасно заменяем _SIG_SET_BINOP в include/linux/signal.h через #if по _NSIG_WORDS
           sig_h = common_dir / "include/linux/signal.h"
           if sig_h.exists():
               s_txt = sig_h.read_text(encoding="utf-8")
-              s_txt = re.sub(
-                  r'\bb2\s*=\s*b->sig\[2\]\s*;',
-                  'b2 = (_NSIG_WORDS > 2) ? b->sig[2] : 0;',
-                  s_txt
-              )
-              s_txt = re.sub(
-                  r'\bb3\s*=\s*b->sig\[3\]\s*;',
-                  'b3 = (_NSIG_WORDS > 3) ? b->sig[3] : 0;',
-                  s_txt
-              )
-              s_txt = re.sub(
-                  r'\ba2\s*=\s*a->sig\[2\]\s*;',
-                  'a2 = (_NSIG_WORDS > 2) ? a->sig[2] : 0;',
-                  s_txt
-              )
-              s_txt = re.sub(
-                  r'\ba3\s*=\s*a->sig\[3\]\s*;',
-                  'a3 = (_NSIG_WORDS > 3) ? a->sig[3] : 0;',
-                  s_txt
-              )
-              sig_h.write_text(s_txt, encoding="utf-8")
-              print("Guard-patched _SIG_SET_BINOP in include/linux/signal.h")
+              pattern = re.compile(r'#define\s+_SIG_SET_BINOP\(.*?\n\n', re.DOTALL)
+              replacement = """#define _SIG_SET_BINOP(a, b, op) \\
+do { \\
+\tunsigned long *__a = (a)->sig, *__b = (b)->sig; \\
+\t__a[0] = op(__a[0], __b[0]); \\
+#if _NSIG_WORDS >= 2
+\t__a[1] = op(__a[1], __b[1]); \\
+#endif
+#if _NSIG_WORDS >= 3
+\t__a[2] = op(__a[2], __b[2]); \\
+#endif
+#if _NSIG_WORDS >= 4
+\t__a[3] = op(__a[3], __b[3]); \\
+#endif
+} while (0)
+
+"""
+              if pattern.search(s_txt):
+                  s_txt = pattern.sub(replacement, s_txt, count=1)
+                  sig_h.write_text(s_txt, encoding="utf-8")
+                  print("Replaced _SIG_SET_BINOP cleanly in include/linux/signal.h")
           PYEOF
 
       - name: Configure defconfig fragment for KSU & SUSFS

@@ -96,15 +96,23 @@ jobs:
           EOF
 
           python3 - << 'PYEOF'
+          import re
           from pathlib import Path
 
-          build_bazel = Path("BUILD.bazel")
-          if build_bazel.exists():
-              text = build_bazel.read_text(encoding="utf-8")
-              if "check_defconfig" in text:
-                  text = text.replace("check_defconfig = True", "check_defconfig = False")
-                  text = text.replace("check_defconfig = None", "check_defconfig = False")
-              build_bazel.write_text(text, encoding="utf-8")
+          root = Path("/home/runner/kernel_work")
+          targets = [root / "common" / "BUILD.bazel"]
+          kleaf_dir = root / "build" / "kernel" / "kleaf"
+          if kleaf_dir.exists():
+              targets.extend(kleaf_dir.rglob("*.bzl"))
+
+          for path in targets:
+              if not path.exists():
+                  continue
+              content = path.read_text(encoding="utf-8")
+              updated = re.sub(r'\bcheck_defconfig\s*=\s*(True|None)', 'check_defconfig = False', content)
+              if updated != content:
+                  path.write_text(updated, encoding="utf-8")
+                  print(f"Patched check_defconfig in {path}")
           PYEOF
 
           cd ~/kernel_work

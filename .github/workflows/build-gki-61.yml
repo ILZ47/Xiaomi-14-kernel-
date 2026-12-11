@@ -114,30 +114,43 @@ jobs:
               code = init_c.read_text(encoding="utf-8")
               ksu_root = init_c.parent.parent
 
-              # Убираем ранее добавленные строки, чтобы не было дублей
               lines = [
                   ln for ln in code.splitlines()
                   if ln.strip() not in (
                       "bool ksu_late_loaded = false;",
                       "static inline void ksu_app_profile_init(void) {}",
+                      "static inline void ksu_lsm_hook_exit(void) {}",
                   )
               ]
               cleaned = "\n".join(lines)
 
-              app_prof_declared = any(
-                  "ksu_app_profile_init" in f.read_text(encoding="utf-8", errors="ignore")
-                  for f in ksu_root.rglob("*.h")
-              ) or bool(re.search(r'\b(void|static\s+inline\s+void)\s+ksu_app_profile_init\b', cleaned))
+              headers_and_c = [
+                  f.read_text(encoding="utf-8", errors="ignore")
+                  for f in ksu_root.rglob("*")
+                  if f.suffix in (".h", ".c") and f != init_c
+              ]
+              all_other_text = "\n".join(headers_and_c)
+
+              app_prof_declared = bool(
+                  re.search(r'\b(void|static\s+inline\s+void)\s+ksu_app_profile_init\b', cleaned + "\n" + all_other_text)
+              )
+              lsm_exit_declared = bool(
+                  re.search(r'\b(void|static\s+inline\s+void)\s+ksu_lsm_hook_exit\b', cleaned + "\n" + all_other_text)
+              )
 
               decls = []
-              if "ksu_late_loaded" in cleaned and not re.search(r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b', cleaned):
+              if "ksu_late_loaded" in cleaned and not re.search(
+                  r'\b(bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b',
+                  cleaned + "\n" + all_other_text,
+              ):
                   decls.append("bool ksu_late_loaded = false;")
               if "ksu_app_profile_init(" in cleaned and not app_prof_declared:
                   decls.append("static inline void ksu_app_profile_init(void) {}")
+              if "ksu_lsm_hook_exit(" in cleaned and not lsm_exit_declared:
+                  decls.append("static inline void ksu_lsm_hook_exit(void) {}")
 
               if decls:
                   block = "\n" + "\n".join(decls) + "\n\n"
-                  # Вставляем строго ПОСЛЕ последнего #include
                   includes = list(re.finditer(r'^\s*#include\b[^\n]*$', cleaned, flags=re.MULTILINE))
                   if includes:
                       pos = includes[-1].end()
@@ -149,6 +162,7 @@ jobs:
                       else:
                           cleaned = cleaned + block
                   init_c.write_text(cleaned + "\n", encoding="utf-8")
+                  print(f"Patched {init_c} with: {decls}")
 
           extrawarn = common_dir / "scripts/Makefile.extrawarn"
           if extrawarn.exists():

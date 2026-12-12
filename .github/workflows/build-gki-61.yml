@@ -33,7 +33,6 @@ jobs:
       KSU_BRANCH: ${{ inputs.ksu_branch }}
       WORK: /home/runner/kernel_work
       MANIFEST_URL: https://android.googlesource.com/kernel/manifest
-      # Подпись менеджера FinaSU v2.0.0 (размер сертификата : sha256)
       FINASU_SIG: "0x2cc:2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
 
     steps:
@@ -63,7 +62,6 @@ jobs:
           echo "Manifest URL: $MANIFEST_URL"
           echo "Branch: $KERNEL_BRANCH"
 
-          # Проверяем, что репозиторий и ветка существуют
           if [ -z "$(git ls-remote --heads "$MANIFEST_URL" "$KERNEL_BRANCH")" ]; then
             echo "::error::Branch '$KERNEL_BRANCH' not found in $MANIFEST_URL"
             exit 1
@@ -78,10 +76,145 @@ jobs:
         run: |
           set -e
           cd "$WORK/common"
-          git clone --depth=1 -b "$KSU_BRANCH" "https://github.com/${KSU_REPO}.git" KernelSU-Next
+          git clone --depth=1 -b "$KSU_BRANCH" "https://github.com/$KSU_REPO.git" KernelSU-Next
 
           # symlink drivers/kernelsu на KernelSU-Next/kernel
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
 
-          # Makefile
-          if ! grep -q "kernelsu" drivers/Makefile;
+          # Makefile (символ доллара записан кодом \x24)
+          if ! grep -q "kernelsu" drivers/Makefile; then
+            printf '\nobj-\x24(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          fi
+
+          # Kconfig: вставляем source перед последним endmenu
+          if ! grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig; then
+            if tail -n 1 drivers/Kconfig | grep -qx "endmenu"; then
+              head -n -1 drivers/Kconfig > /tmp/Kconfig.new
+              echo 'source "drivers/kernelsu/Kconfig"' >> /tmp/Kconfig.new
+              echo "endmenu" >> /tmp/Kconfig.new
+              cp /tmp/Kconfig.new drivers/Kconfig
+            else
+              echo 'source "drivers/kernelsu/Kconfig"' >> drivers/Kconfig
+            fi
+          fi
+
+          # Добавляем подпись менеджера FinaSU в список доверенных
+          sed -i "s|^KSU_NEXT_MANAGER_LIST := |KSU_NEXT_MANAGER_LIST := $FINASU_SIG,|" KernelSU-Next/kernel/Kbuild
+          if ! grep -q "^KSU_NEXT_MANAGER_LIST := $FINASU_SIG," KernelSU-Next/kernel/Kbuild; then
+            echo "::error::Не удалось добавить подпись FinaSU в Kbuild"
+            grep -n "MANAGER_LIST" KernelSU-Next/kernel/Kbuild || true
+            exit 1
+          fi
+          grep -n "^KSU_NEXT_MANAGER_LIST :=" KernelSU-Next/kernel/Kbuild
+
+          git -C KernelSU-Next log -1 --oneline
+          ls drivers/kernelsu/
+
+      - name: Clone and apply SUSFS kernel patches
+        run: |
+          set -e
+          cd "$WORK"
+          git clone --depth=1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          SUSFS="$WORK/susfs4ksu"
+
+          cd "$WORK/common"
+          cp "$SUSFS"/kernel_patches/fs/* fs/
+          cp "$SUSFS"/kernel_patches/include/linux/* include/linux/
+
+          PATCH="$SUSFS/kernel_patches/50_add_susfs_in_$SUSFS_BRANCH.patch"
+          if ! patch -p1 --forward < "$PATCH"; then
+            echo "::error::SUSFS kernel patch failed. Rejected hunks:"
+            find . -name '*.rej' -print
+            exit 1
+          fi
+
+      - name: Configure defconfig and relax build checks
+        run: |
+          set -e
+          cd "$WORK/common"
+
+          cat << 'EOF' > /tmp/ksu_susfs.cfg
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          EOF
+
+          while IFS='=' read -r opt val; do
+            name="${opt#CONFIG_}"
+            if ! grep -rq "config $name" drivers/kernelsu fs include --include="Kconfig*" 2>/dev/null; then
+              echo "::warning::Option $opt not found in Kconfig (renamed or removed?)"
+            fi
+          done < /tmp/ksu_susfs.cfg
+
+          cat /tmp/ksu_susfs.cfg >> arch/arm64/configs/gki_defconfig
+
+          if [ -f build.config.gki ]; then
+            sed -i 's/check_defconfig//' build.config.gki
+          fi
+          sed -i 's/ -dirty//g' scripts/setlocalversion
+
+          # Опустошаем (НЕ удаляем) файлы protected exports
+          for f in android/abi_gki_protected_exports_*; do
+            if [ -f "$f" ]; then
+              : > "$f"
+            fi
+          done
+
+          if [ -f scripts/Makefile.extrawarn ]; then
+            sed -i 's/KBUILD_CFLAGS += -Werror/# KBUILD_CFLAGS += -Werror/' scripts/Makefile.extrawarn
+            sed -i 's/ifdef CONFIG_WERROR/ifeq (0,1)/' scripts/Makefile.extrawarn
+            if ! grep -q "Wno-array-bounds" scripts/Makefile.extrawarn; then
+              echo "" >> scripts/Makefile.extrawarn
+              echo "KBUILD_CFLAGS += -Wno-array-bounds -Wno-error=array-bounds" >> scripts/Makefile.extrawarn
+            fi
+          fi
+
+      - name: Build GKI kernel with Bazel
+        run: |
+          cd "$WORK"
+          tools/bazel run \
+            --config=fast \
+            --verbose_failures \
+            --//build/kernel/kleaf:kmi_symbol_list_strict_mode=false \
+            //common:kernel_aarch64_dist -- \
+            --dist_dir=out/dist
+
+      - name: Verify FinaSU signature is built into the kernel
+        run: |
+          if strings "$WORK/out/dist/Image" | grep -q "$FINASU_SIG"; then
+            echo "OK: FinaSU signature found in Image"
+          else
+            echo "::warning::FinaSU signature NOT found in Image"
+          fi
+
+      - name: Stage FinaSU v2.0.0 bundle artifacts
+        run: |
+          mkdir -p "$WORK/out/dist"
+          BUNDLE_PATH=""
+          if [ -f "${{ github.workspace }}/FinaSU_v2.0.0_kernel-bundle.zip" ]; then
+            BUNDLE_PATH="${{ github.workspace }}/FinaSU_v2.0.0_kernel-bundle.zip"
+          elif [ -f "$HOME/FinaSU_v2.0.0_kernel-bundle.zip" ]; then
+            BUNDLE_PATH="$HOME/FinaSU_v2.0.0_kernel-bundle.zip"
+          fi
+
+          if [ -n "$BUNDLE_PATH" ]; then
+            mkdir -p ~/finasu_bundle
+            unzip -o "$BUNDLE_PATH" -d ~/finasu_bundle
+            cp ~/finasu_bundle/arm64/android14-6.1_kernelsu.ko "$WORK/out/dist/" 2>/dev/null || true
+            cp ~/finasu_bundle/ksud/android-arm64 "$WORK/out/dist/" 2>/dev/null || true
+          fi
+
+      - name: Upload built kernel images as artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: gki-6.1-ksu-susfs-images
+          path: |
+            /home/runner/kernel_work/out/dist/Image
+            /home/runner/kernel_work/out/dist/Image.l

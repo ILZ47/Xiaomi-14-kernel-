@@ -1,26 +1,37 @@
-name: Build GKI 6.1 (KernelSU + SUSFS for FinaSU)
+name: Build GKI 6.1 (KernelSU-Next + SUSFS for FinaSU)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'GKI Kernel Branch'
+        description: 'GKI manifest branch'
         required: true
         default: 'common-android14-6.1'
       susfs_branch:
-        description: 'SUSFS Branch (e.g. gki-android14-6.1)'
+        description: 'SUSFS branch (susfs4ksu)'
         required: true
         default: 'gki-android14-6.1'
-      ksu_variant:
-        description: 'KernelSU variant (main / next)'
+      ksu_repo:
+        description: 'KernelSU-Next repo with built-in SUSFS (owner/name)'
         required: true
-        default: 'next'
+        default: 'pershoot/KernelSU-Next'
+      ksu_branch:
+        description: 'KernelSU-Next branch'
+        required: true
+        default: 'dev-susfs'
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 360
     permissions:
       contents: write
+    env:
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+      KSU_REPO: ${{ inputs.ksu_repo }}
+      KSU_BRANCH: ${{ inputs.ksu_branch }}
+      WORK: /home/runner/kernel_work
 
     steps:
       - name: Checkout repository
@@ -28,7 +39,9 @@ jobs:
 
       - name: Maximize disk space on runner
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL \
+                      /opt/ghc /usr/share/swift /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune -af || true
           df -h
 
       - name: Install build dependencies & repo
@@ -39,174 +52,21 @@ jobs:
           sudo chmod a+rx /usr/local/bin/repo
           git config --global user.name "GitHub Actions"
           git config --global user.email "actions@github.com"
+          git config --global color.ui false
 
       - name: Sync GKI 6.1 kernel sources
         run: |
-          mkdir -p ~/kernel_work && cd ~/kernel_work
-          repo init -u https://android.googlesource.com/kernel/manifest -b "${{ inputs.kernel_branch }}" --depth=1
-          repo sync -c -j$(nproc) --no-tags --fail-fast
+          mkdir -p "$WORK" && cd "$WORK"
+          repo init -u https://android.googlesource.com/kernel/manifest -b "$KERNEL_BRANCH" --depth=1 --no-clone-bundle
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --fail-fast
 
-      - name: Integrate KernelSU
+      - name: Integrate KernelSU-Next (SUSFS built in)
         run: |
-          cd ~/kernel_work/common
-          if [ "${{ inputs.ksu_variant }}" = "next" ]; then
-            curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
-          else
-            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
-          fi
+          set -e
+          cd "$WORK/common"
+          git clone --depth=1 -b "$KSU_BRANCH" "https://github.com/${KSU_REPO}.git" KernelSU-Next
 
-      - name: Clone & apply SUSFS patches
-        run: |
-          cd ~/kernel_work
-          git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || \
-          git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/pershoot/susfs4ksu.git susfs4ksu
+          # drivers/kernelsu -> ../KernelSU-Next/kernel
+          ln -sfn "$(realpath --relative-to=drivers KernelSU-Next/kernel)" drivers/kernelsu
 
-          cd ~/kernel_work/common
-          cp ../susfs4ksu/kernel_patches/fs/* fs/
-          cp ../susfs4ksu/kernel_patches/include/linux/* include/linux/
-          git checkout -- include/linux/signal.h 2>/dev/null || true
-          patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_"${{ inputs.susfs_branch }}".patch || true
-          git checkout -- include/linux/signal.h 2>/dev/null || true
-
-          for ksu_path in KernelSU-Next KernelSU drivers/kernelsu; do
-            if [ -d "$ksu_path" ] && [ -f "../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
-              (cd "$ksu_path" && patch -p1 --forward < "$(realpath ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch)") || true
-            fi
-          done
-
-      - name: Configure defconfig fragment & apply source fixes
-        run: |
-          cd ~/kernel_work/common
-          cat << 'EOF' > arch/arm64/configs/ksu_susfs.fragment
-          CONFIG_KSU=y
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y
-          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
-          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          EOF
-
-          python3 - << 'PYEOF'
-          import re
-          from pathlib import Path
-
-          root = Path("/home/runner/kernel_work")
-          common_dir = root / "common"
-
-          candidates = [
-              common_dir / "drivers/kernelsu/core/init.c",
-              common_dir / "KernelSU/kernel/core/init.c",
-              common_dir / "KernelSU-Next/kernel/core/init.c",
-          ]
-          for init_c in candidates:
-              if not init_c.exists():
-                  continue
-              code = init_c.read_text(encoding="utf-8")
-
-              lines = [
-                  ln for ln in code.splitlines()
-                  if ln.strip() not in (
-                      "bool ksu_late_loaded = false;",
-                      "static inline void ksu_app_profile_init(void) {}",
-                      "static inline void ksu_lsm_hook_exit(void) {}",
-                  )
-              ]
-              cleaned = "\n".join(lines)
-
-              decls = []
-              if "ksu_late_loaded" in cleaned and "ksu_late_loaded =" not in cleaned:
-                  decls.append("bool ksu_late_loaded = false;")
-              if "ksu_lsm_hook_exit" in cleaned and "ksu_lsm_hook_exit(" in cleaned:
-                  # Проверяем, не определена ли функция в этом же файле (кроме вызова с точкой с запятой)
-                  if not re.search(r'\b(?:void|static\s+inline\s+void|int)\s+ksu_lsm_hook_exit\s*\([^)]*\)\s*\{', cleaned):
-                      decls.append("static inline void ksu_lsm_hook_exit(void) {}")
-
-              if decls:
-                  block = "\n" + "\n".join(decls) + "\n\n"
-                  includes = list(re.finditer(r'^\s*#include\b[^\n]*$', cleaned, flags=re.MULTILINE))
-                  if includes:
-                      pos = includes[-1].end()
-                      cleaned = cleaned[:pos] + block + cleaned[pos:]
-                  else:
-                      cleaned = block + cleaned
-                  init_c.write_text(cleaned + "\n", encoding="utf-8")
-                  print(f"Patched {init_c} with: {decls}")
-
-          extrawarn = common_dir / "scripts/Makefile.extrawarn"
-          if extrawarn.exists():
-              ew_txt = extrawarn.read_text(encoding="utf-8")
-              ew_txt = ew_txt.replace("KBUILD_CFLAGS += -Werror", "# KBUILD_CFLAGS += -Werror")
-              ew_txt = ew_txt.replace("ifdef CONFIG_WERROR", "ifeq (0,1)")
-              if "-Wno-array-bounds" not in ew_txt:
-                  ew_txt += "\nKBUILD_CFLAGS += -Wno-array-bounds -Wno-error=array-bounds\n"
-              extrawarn.write_text(ew_txt, encoding="utf-8")
-
-          build_bazel = common_dir / "BUILD.bazel"
-          if build_bazel.exists():
-              txt = build_bazel.read_text(encoding="utf-8")
-              if "ksu_susfs.fragment" not in txt:
-                  txt = txt.replace(
-                      'defconfig_fragments = [',
-                      'defconfig_fragments = [\n        "arch/arm64/configs/ksu_susfs.fragment",'
-                  )
-              build_bazel.write_text(txt, encoding="utf-8")
-
-          kleaf_dir = root / "build" / "kernel" / "kleaf"
-          if kleaf_dir.exists():
-              for bzl in kleaf_dir.rglob("*.bzl"):
-                  content = bzl.read_text(encoding="utf-8")
-                  if "savedefconfig does not match" in content:
-                      lines = content.splitlines()
-                      new_lines = [
-                          line.replace("fail(", "# fail(") if "savedefconfig does not match" in line else line
-                          for line in lines
-                      ]
-                      bzl.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-          PYEOF
-
-      - name: Build GKI kernel with Bazel
-        run: |
-          cd ~/kernel_work
-          tools/bazel run //common:kernel_aarch64_dist -- \
-            --config=fast \
-            --dist_dir=out/dist \
-            --//build/kernel/kleaf:kmi_symbol_list_strict_mode=false
-
-      - name: Stage FinaSU v2.0.0 bundle artifacts
-        run: |
-          mkdir -p ~/kernel_work/out/dist
-          BUNDLE_PATH=""
-          if [ -f "${{ github.workspace }}/FinaSU_v2.0.0_kernel-bundle.zip" ]; then
-            BUNDLE_PATH="${{ github.workspace }}/FinaSU_v2.0.0_kernel-bundle.zip"
-          elif [ -f "$HOME/FinaSU_v2.0.0_kernel-bundle.zip" ]; then
-            BUNDLE_PATH="$HOME/FinaSU_v2.0.0_kernel-bundle.zip"
-          fi
-
-          if [ -n "$BUNDLE_PATH" ]; then
-            mkdir -p ~/finasu_bundle
-            unzip -o "$BUNDLE_PATH" -d ~/finasu_bundle
-            cp ~/finasu_bundle/arm64/android14-6.1_kernelsu.ko ~/kernel_work/out/dist/ 2>/dev/null || true
-            cp ~/finasu_bundle/ksud/android-arm64 ~/kernel_work/out/dist/ 2>/dev/null || true
-          fi
-
-      - name: Upload built kernel images as artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: gki-6.1-ksu-susfs-images
-          path: |
-            ~/kernel_work/out/dist/Image
-            ~/kernel_work/out/dist/Image.lz4
-            ~/kernel_work/out/dist/Image.gz
-            ~/kernel_work/out/dist/android14-6.1_kernelsu.ko
-            ~/kernel_work/out/dist/android-arm64
-          if-no-files-found: ignore
+          grep -q kernelsu drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >>

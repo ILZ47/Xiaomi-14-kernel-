@@ -124,44 +124,36 @@ jobs:
               ]
               cleaned = "\n".join(lines)
 
-              init_fn_match = re.search(r'\b(?:int|void|static\s+int|static\s+void)\s+kernelsu_init\s*\(', cleaned)
-              prefix_before_init = cleaned[:init_fn_match.start()] if init_fn_match else cleaned
-
-              headers_text = "\n".join(
+              other_files_text = "\n".join(
                   f.read_text(encoding="utf-8", errors="ignore")
-                  for f in ksu_root.rglob("*.h")
+                  for f in ksu_root.rglob("*")
+                  if f.suffix in (".h", ".c") and f != init_c
               )
 
               decls = []
-              if "ksu_late_loaded" in cleaned and not re.search(
-                  r'\b(?:bool|static\s+bool|extern\s+bool)\s+ksu_late_loaded\b',
-                  prefix_before_init,
-              ):
+              if "ksu_late_loaded" in cleaned and "bool ksu_late_loaded" not in other_files_text:
                   decls.append("bool ksu_late_loaded = false;")
 
               if "ksu_app_profile_init(" in cleaned and not re.search(
-                  r'\bksu_app_profile_init\s*\(',
-                  prefix_before_init + "\n" + headers_text,
+                  r'\b(?:void|static\s+inline\s+void)\s+ksu_app_profile_init\b',
+                  other_files_text,
               ):
                   decls.append("static inline void ksu_app_profile_init(void) {}")
 
               if "ksu_lsm_hook_exit(" in cleaned and not re.search(
-                  r'\bksu_lsm_hook_exit\s*\(',
-                  prefix_before_init + "\n" + headers_text,
+                  r'\b(?:void|static\s+inline\s+void)\s+ksu_lsm_hook_exit\b',
+                  other_files_text,
               ):
                   decls.append("static inline void ksu_lsm_hook_exit(void) {}")
 
               if decls:
                   block = "\n" + "\n".join(decls) + "\n\n"
-                  if init_fn_match:
-                      cleaned = cleaned[:init_fn_match.start()] + block + cleaned[init_fn_match.start():]
+                  includes = list(re.finditer(r'^\s*#include\b[^\n]*$', cleaned, flags=re.MULTILINE))
+                  if includes:
+                      pos = includes[-1].end()
+                      cleaned = cleaned[:pos] + block + cleaned[pos:]
                   else:
-                      includes = list(re.finditer(r'^\s*#include\b[^\n]*$', cleaned, flags=re.MULTILINE))
-                      if includes:
-                          pos = includes[-1].end()
-                          cleaned = cleaned[:pos] + block + cleaned[pos:]
-                      else:
-                          cleaned = block + cleaned
+                      cleaned = block + cleaned
                   init_c.write_text(cleaned + "\n", encoding="utf-8")
                   print(f"Patched {init_c} with: {decls}")
 

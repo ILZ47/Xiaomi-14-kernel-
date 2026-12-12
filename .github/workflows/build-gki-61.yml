@@ -112,7 +112,6 @@ jobs:
               if not init_c.exists():
                   continue
               code = init_c.read_text(encoding="utf-8")
-              ksu_root = init_c.parent.parent
 
               lines = [
                   ln for ln in code.splitlines()
@@ -124,27 +123,13 @@ jobs:
               ]
               cleaned = "\n".join(lines)
 
-              other_files_text = "\n".join(
-                  f.read_text(encoding="utf-8", errors="ignore")
-                  for f in ksu_root.rglob("*")
-                  if f.suffix in (".h", ".c") and f != init_c
-              )
-
               decls = []
-              if "ksu_late_loaded" in cleaned and "bool ksu_late_loaded" not in other_files_text:
+              if "ksu_late_loaded" in cleaned and "ksu_late_loaded =" not in cleaned:
                   decls.append("bool ksu_late_loaded = false;")
-
-              if "ksu_app_profile_init(" in cleaned and not re.search(
-                  r'\b(?:void|static\s+inline\s+void)\s+ksu_app_profile_init\b',
-                  other_files_text,
-              ):
-                  decls.append("static inline void ksu_app_profile_init(void) {}")
-
-              if "ksu_lsm_hook_exit(" in cleaned and not re.search(
-                  r'\b(?:void|static\s+inline\s+void)\s+ksu_lsm_hook_exit\b',
-                  other_files_text,
-              ):
-                  decls.append("static inline void ksu_lsm_hook_exit(void) {}")
+              if "ksu_lsm_hook_exit" in cleaned and "ksu_lsm_hook_exit(" in cleaned:
+                  # Проверяем, не определена ли функция в этом же файле (кроме вызова с точкой с запятой)
+                  if not re.search(r'\b(?:void|static\s+inline\s+void|int)\s+ksu_lsm_hook_exit\s*\([^)]*\)\s*\{', cleaned):
+                      decls.append("static inline void ksu_lsm_hook_exit(void) {}")
 
               if decls:
                   block = "\n" + "\n".join(decls) + "\n\n"

@@ -1,12 +1,12 @@
-name: Build GKI 6.1 (KernelSU-Next + SUSFS for FinaSU)
+name: Build GKI 6.1.157 (KernelSU-Next + SUSFS for FinaSU, Xiaomi 14)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'GKI manifest branch'
+        description: 'GKI manifest branch (6.1.157 = 2025-12 release branch)'
         required: true
-        default: 'common-android14-6.1'
+        default: 'common-android14-6.1-2025-12'
       susfs_branch:
         description: 'SUSFS branch (susfs4ksu)'
         required: true
@@ -34,6 +34,8 @@ jobs:
       WORK: /home/runner/kernel_work
       MANIFEST_URL: https://android.googlesource.com/kernel/manifest
       FINASU_SIG: "0x2cc:2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
+      TARGET_SUBLEVEL: "157"
+      TARGET_COMMIT: "14047afecd8b"
 
     steps:
       - name: Checkout repository
@@ -56,7 +58,7 @@ jobs:
           git config --global user.email "actions@github.com"
           git config --global color.ui false
 
-      - name: Sync GKI 6.1 kernel sources
+      - name: Sync GKI kernel sources
         run: |
           set -e
           echo "Manifest URL: $MANIFEST_URL"
@@ -64,6 +66,8 @@ jobs:
 
           if [ -z "$(git ls-remote --heads "$MANIFEST_URL" "$KERNEL_BRANCH")" ]; then
             echo "::error::Branch '$KERNEL_BRANCH' not found in $MANIFEST_URL"
+            echo "Доступные ветки 6.1:"
+            git ls-remote --heads "$MANIFEST_URL" | grep "6.1" || true
             exit 1
           fi
 
@@ -71,6 +75,20 @@ jobs:
           cd "$WORK"
           repo init -u "$MANIFEST_URL" -b "$KERNEL_BRANCH" --depth=1 --no-clone-bundle
           repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --fail-fast
+
+      - name: Check kernel version and commit
+        run: |
+          cd "$WORK/common"
+          SUBLEVEL=$(sed -n 's/^SUBLEVEL = //p' Makefile)
+          COMMIT=$(git rev-parse --short=12 HEAD)
+          echo "Kernel sublevel: 6.1.$SUBLEVEL"
+          echo "Kernel commit:   $COMMIT (целевой на телефоне: $TARGET_COMMIT)"
+          if [ "$SUBLEVEL" != "$TARGET_SUBLEVEL" ]; then
+            echo "::warning::Sublevel 6.1.$SUBLEVEL не совпадает с телефоном (6.1.$TARGET_SUBLEVEL)"
+          fi
+          if [ "$COMMIT" != "$TARGET_COMMIT" ]; then
+            echo "::warning::Коммит $COMMIT не совпадает с телефоном ($TARGET_COMMIT), но sublevel может быть тем же"
+          fi
 
       - name: Integrate KernelSU-Next (SUSFS built in)
         run: |
@@ -123,8 +141,12 @@ jobs:
 
           PATCH="$SUSFS/kernel_patches/50_add_susfs_in_$SUSFS_BRANCH.patch"
           if ! patch -p1 --forward < "$PATCH"; then
-            echo "::error::SUSFS kernel patch failed. Rejected hunks:"
+            echo "::error::SUSFS kernel patch failed (патч написан под более новое ядро?). Rejected hunks:"
             find . -name '*.rej' -print
+            for r in $(find . -name '*.rej'); do
+              echo "===== $r ====="
+              cat "$r"
+            done
             exit 1
           fi
 
@@ -186,8 +208,9 @@ jobs:
             //common:kernel_aarch64_dist -- \
             --dist_dir=out/dist
 
-      - name: Verify FinaSU signature is built into the kernel
+      - name: Verify built kernel
         run: |
+          strings "$WORK/out/dist/Image" | grep -m1 "Linux version" | cut -c1-90
           if strings "$WORK/out/dist/Image" | grep -q "$FINASU_SIG"; then
             echo "OK: FinaSU signature found in Image"
           else
@@ -217,4 +240,8 @@ jobs:
           name: gki-6.1-ksu-susfs-images
           path: |
             /home/runner/kernel_work/out/dist/Image
-            /home/runner/kernel_work/out/dist/Image.l
+            /home/runner/kernel_work/out/dist/Image.lz4
+            /home/runner/kernel_work/out/dist/Image.gz
+            /home/runner/kernel_work/out/dist/android14-6.1_kernelsu.ko
+            /home/runner/kernel_work/out/dist/android-arm64
+          if-no-files-found: warn
